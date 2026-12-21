@@ -1,0 +1,250 @@
+name: Sync ZCode Desktop release
+
+on:
+  schedule:
+    - cron: '0 0 * * *' # UTC 00:00 / 北京时间 08:00
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-zcode-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      PLATFORM: windows-x86_64
+      CHANNEL: "1" # 1=stable, 3=preview
+      MANIFEST_URL: https://zcode.z.ai/api/v1/releases/electron/manifest?platform=windows-x86_64&channel=1
+
+    steps:
+      - name: Fetch upstream manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          headers=(
+            -H "Accept: application/x-yaml,text/yaml,text/plain,*/*"
+            -H "X-Platform: ${PLATFORM}"
+            -H "X-Release-Channel: ${CHANNEL}"
+          )
+          code=$(curl -sS -L --compressed --retry 3 --retry-delay 2 --max-time 120 \
+            -o upstream-manifest.yml -w '%{http_code}' \
+            "${headers[@]}" "$MANIFEST_URL")
+          echo "manifest HTTP $code"
+          if [ "$code" != "200" ]; then
+            echo "Upstream manifest request failed; body:"
+            head -c 2000 upstream-manifest.yml || true
+            exit 1
+          fi
+          echo "--- upstream manifest (first 4000 bytes) ---"
+          head -c 4000 upstream-manifest.yml
+          echo
+          echo "--- end ---"
+
+      - name: Setup Python
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet pyyaml
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Read version and check existing release
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$("$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import yaml
+          with open("upstream-manifest.yml", encoding="utf-8") as f:
+              data = yaml.safe_load(f.read())
+          version = str(data.get("version", "")).strip() if isinstance(data, dict) else ""
+          if not version:
+              raise SystemExit("manifest has no version")
+          print(version)
+          PY
+          )
+          tag="zcode-${version}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'manifest.yml'; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download assets and build mirrored manifest
+        if: steps.meta.outputs.exists != 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import base64
+          import hashlib
+          import os
+          import re
+          import urllib.parse
+          import urllib.request
+
+          import yaml
+
+          REPO = os.environ["REPO"]
+          TAG = os.environ["RELEASE_TAG"]
+          MANIFEST_ORIGIN = "https://zcode.z.ai/"
+          OUT_DIR = "dist"
+          os.makedirs(OUT_DIR, exist_ok=True)
+
+          with open("upstream-manifest.yml", encoding="utf-8") as f:
+              data = yaml.safe_load(f.read())
+          if not isinstance(data, dict):
+              raise SystemExit("manifest root is not a mapping")
+
+          def b64_sha512(path):
+              h = hashlib.sha512()
+              with open(path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return base64.b64encode(h.digest()).decode()
+
+          # (container dict, key holding the url/path, raw url)
+          targets = []
+          if isinstance(data.get("files"), list) and data["files"]:
+              for entry in data["files"]:
+                  if not isinstance(entry, dict):
+                      continue
+                  if "url" in entry:
+                      targets.append((entry, "url", str(entry["url"])))
+                  elif "path" in entry:
+                      targets.append((entry, "path", str(entry["path"])))
+          # Top-level path duplicates files[0].url in the upstream manifest;
+          # rewrite it too so no CDN URL is left in the mirrored manifest.
+          if isinstance(data.get("path"), str) and data["path"].strip():
+              targets.append((data, "path", data["path"]))
+
+          if not targets:
+              raise SystemExit("manifest has neither files[] nor path")
+
+          packages = data.get("packages")
+          if isinstance(packages, dict):
+              for info in packages.values():
+                  if not isinstance(info, dict):
+                      continue
+                  if "path" in info:
+                      targets.append((info, "path", str(info["path"])))
+                  elif "url" in info:
+                      targets.append((info, "url", str(info["url"])))
+
+          if not targets:
+              raise SystemExit("no downloadable artifacts found in manifest")
+
+          downloaded = {}
+          used_names = {"manifest.yml"}
+
+          def pick_name(abs_url):
+              path = urllib.parse.urlparse(abs_url).path
+              name = os.path.basename(urllib.parse.unquote(path)) or "artifact"
+              name = re.sub(r'[\\/:*?"<>|]', "_", name)
+              base, ext = os.path.splitext(name)
+              candidate = name
+              n = 1
+              while candidate in used_names:
+                  n += 1
+                  candidate = f"{base}-{n}{ext}"
+              used_names.add(candidate)
+              return candidate
+
+          for container, key, raw_url in targets:
+              abs_url = urllib.parse.urljoin(MANIFEST_ORIGIN, raw_url)
+              if abs_url in downloaded:
+                  asset_name, local_path = downloaded[abs_url]
+              else:
+                  asset_name = pick_name(abs_url)
+                  local_path = os.path.join(OUT_DIR, asset_name)
+                  print(f"* downloading {abs_url} -> {local_path}", flush=True)
+                  req = urllib.request.Request(
+                      abs_url,
+                      headers={"User-Agent": "ZCode-Sync/1.0", "Accept": "*/*"},
+                  )
+                  with urllib.request.urlopen(req, timeout=300) as resp, open(local_path, "wb") as out:
+                      while True:
+                          block = resp.read(1024 * 1024)
+                          if not block:
+                              break
+                          out.write(block)
+                  size = os.path.getsize(local_path)
+                  print(f"  saved {size} bytes", flush=True)
+
+                  sha512 = container.get("sha512")
+                  if isinstance(sha512, str) and sha512.strip():
+                      actual = b64_sha512(local_path)
+                      if actual != sha512.strip():
+                          raise SystemExit(
+                              f"sha512 mismatch for {abs_url}: expected {sha512}, got {actual}"
+                          )
+                      print("  sha512 ok", flush=True)
+                  expected_size = container.get("size")
+                  if isinstance(expected_size, int) and expected_size > 0 and size != expected_size:
+                      raise SystemExit(
+                          f"size mismatch for {abs_url}: expected {expected_size}, got {size}"
+                      )
+                  downloaded[abs_url] = (asset_name, local_path)
+
+              new_url = (
+                  f"https://github.com/{REPO}/releases/download/{TAG}/"
+                  f"{urllib.parse.quote(asset_name)}"
+              )
+              container[key] = new_url
+              print(f"  rewrite {key}: {raw_url} -> {new_url}", flush=True)
+
+          manifest_out = os.path.join(OUT_DIR, "manifest.yml")
+          with open(manifest_out, "w", encoding="utf-8", newline="\n") as f:
+              yaml.safe_dump(
+                  data,
+                  f,
+                  sort_keys=False,
+                  allow_unicode=True,
+                  default_flow_style=False,
+              )
+          print(f"wrote {manifest_out}", flush=True)
+          PY
+          ls -lh dist
+
+      - name: Publish release and delete historical versions
+        if: steps.meta.outputs.exists != 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Remove an incomplete same-tag release if one was left behind.
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release delete "$TAG" --repo "$REPO" --yes --cleanup-tag
+          fi
+
+          gh release create "$TAG" dist/* \
+            --repo "$REPO" \
+            --draft \
+            --title "ZCode Desktop ${VERSION} (Windows x64 mirror)" \
+            --notes "Mirror of ZCode Desktop ${VERSION} official release manifest and installer."
+
+          # Publish atomically after all assets uploaded successfully.
+          gh release edit "$TAG" --repo "$REPO" --draft=false --latest
+
+          # Delete all older ZCode mirror releases/tags, keep only the current one.
+          gh release list --repo "$REPO" --limit 1000 --json tagName --jq '.[].tagName' |
+            while IFS= read -r old; do
+              if [[ "$old" == zcode-* && "$old" != "$TAG" ]]; then
+                echo "Deleting old release: $old"
+                gh release delete "$old" --repo "$REPO" --yes --cleanup-tag
+              fi
+            done
