@@ -1,0 +1,51 @@
+name: Sync desktop app update feeds
+
+on:
+  schedule:
+    - cron: '0 0 * * *' # UTC 00:00 / 北京时间 08:00
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: zcode
+            name: ZCode Desktop
+            manifest_url: https://zcode.z.ai/api/v1/releases/electron/manifest?platform=windows-x86_64&channel=1
+          - id: dpsk
+            name: DeepSeek Harness
+            manifest_url: https://download.deepseek.com/dsh-desk/feeds/win-x64/stable.yml
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: sync-feed-${{ matrix.id }}
+      cancel-in-progress: false
+    env:
+      REPO: ${{ github.repository }}
+      GITHUB_TOKEN: ${{ github.token }}
+      FEED_ID: ${{ matrix.id }}
+      FEED_NAME: ${{ matrix.name }}
+      FEED_MANIFEST_URL: ${{ matrix.manifest_url }}
+      TAG: ${{ matrix.id }}-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet pyyaml requests
+
+      - name: Sync ${{ matrix.name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/venv/bin/python" .github/scripts/sync_feed.py sync
